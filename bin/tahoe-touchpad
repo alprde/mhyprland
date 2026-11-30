@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Dokunmatik yüzeyi açar/kapatır (dizüstülerdeki F tuşu) ve göstergeyi gösterir.   Kullanım: tahoe-touchpad"""
+import json, os, subprocess
+
+# Bu dosya varsa yüzey kapalıdır. Hyprland yapılandırması yeniden yüklenince yüzey açılır; hyprland.lua dosyayı da siler.
+STATE = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'tahoe-touchpad-off')
+
+
+def main():
+    mice = json.loads(subprocess.check_output(['hyprctl', 'devices', '-j']))['mice']
+    pads = [m['name'] for m in mice if 'touchpad' in m['name']]
+    if not pads:
+        return
+    enable = os.path.exists(STATE)          # kapalıysa aç, açıksa kapat
+    for name in pads:
+        # aygıt adı Hyprland'in ürettiği sade addır; json.dumps tırnaklı ve kaçışlı Lua dizesi verir
+        subprocess.run(['hyprctl', 'eval', f'hl.device({{ name = {json.dumps(name)}, enabled = {str(enable).lower()} }})'],
+                       stdout=subprocess.DEVNULL, check=False)
+    if enable:
+        os.remove(STATE)
+    else:
+        open(STATE, 'w').close()
+    subprocess.run(['qs', '-c', 'tahoe', 'ipc', 'call', 'osd', 'display', 'tp', '100' if enable else '0',
+                    'false' if enable else 'true'], check=False)
+
+
+if __name__ == '__main__':
+    main()

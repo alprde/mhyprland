@@ -238,13 +238,41 @@ def accent_alpha(acc):
 
 # ───────────────────────── Hyprland yapılandırma üretimi ─────────────────────────
 def get_monitors():
-    try: return json.loads(sh('hyprctl monitors -j'))
+    try: mons = json.loads(sh('hyprctl monitors -j'))
     except Exception: return []
+    reconcile_monitors(mons)
+    return mons
+
+def monitor_ids(live):
+    """Takılı harici ekranların kalıcı kimliği: {bağlantı adı: "desc:Marka Model Seri"}.
+    Dahili ekranın adı sabittir; aynı açıklamalı iki ekran varsa ayırt edilemeyeceği için kimlik verilmez."""
+    desc = {m['name']: (m.get('description') or '').strip() for m in live}
+    return {n: 'desc:' + d for n, d in desc.items()
+            if d and not n.startswith(('eDP', 'HEADLESS', 'WL-')) and list(desc.values()).count(d) == 1}
+
+def reconcile_monitors(live):
+    """S['monitors'] anahtarlarını takılı ekranlara göre düzenler. Sürücü güncellemesi ya da port değişimi DP-1'i
+    DP-2 yapabilir; ayar ekranın kimliğini ('id') izler. Takılı olmayan ekranın ayarı kimliği altında saklanır."""
+    store = S['monitors']
+    for name, mid in monitor_ids(live).items():
+        cur = store.get(name)
+        if cur and cur.get('id') and cur['id'] != mid:
+            store[cur['id']] = store.pop(name)          # bu porta başka ekran takılmış: eskisini kenara al
+            cur = None
+        if not cur or cur.get('id') != mid:
+            old = next((k for k, c in store.items() if k != name and c.get('id') == mid), None)
+            if old: cur = store[name] = store.pop(old)  # aynı ekran başka bağlantı adıyla geldi
+        if cur:
+            cur['id'] = mid                             # kimliği olmayan eski kayıt da burada kimlik kazanır
+            cur['seen'] = int(time.time())
+            for k in [k for k, c in store.items() if k != name and c.get('id') == mid]: del store[k]
 
 def mon_cfg(m):
     c = S['monitors'].get(m['name'])
     if not c:
         c = {'mode': f"{m['width']}x{m['height']}@{round(m['refreshRate'])}", 'scale': m['scale']}
+        mid = monitor_ids([m]).get(m['name']) if 'description' in m else None
+        if mid: c.update(id=mid, seen=int(time.time()))
         S['monitors'][m['name']] = c
     return c
 
@@ -291,17 +319,30 @@ def apply_hypr():
     mons = live + [{'name': n} for n, c in S['monitors'].items()
                    if n not in seen and 'mode' in c and not n.startswith(('HEADLESS', 'WL-'))]
     allnames = [m['name'] for m in mons]
-    names, prim, pos = compute_layout(mons)
+    # Takılı olmayan ekranlar yan yana dizilmez (arada boşluk kalır, imleç geçemez): yerleşim yalnız takılı
+    # olanlarla (hiç harici yoksa en son kullanılanla) hesaplanır, diğerlerinin her biri ana ekrana bitişik yazılır.
+    away = [m for m in mons if m['name'] not in seen]
+    away.sort(key=lambda m: S['monitors'][m['name']].get('seen', 0), reverse=True)
+    docked = any(not n.startswith('eDP') for n in seen)
+    chain = live + ([] if docked else away[:1])
+    names, prim, pos = compute_layout(chain)
     arr = S['arrange']
+    for m in away:
+        n = m['name']
+        if n in pos or not prim: continue
+        w, h = logical(S['monitors'][n]); pw, ph = logical(S['monitors'][prim]); px, py = pos[prim]
+        pos[n] = {'left': (px - w, py), 'above': (px, py - h), 'below': (px, py + ph)}.get(arr, (px + pw, py))
     L = ['-- Tahoe Sistem Ayarları tarafından üretildi. Elle değiştirmeyin.']
     for n in allnames:
         c = S['monitors'][n]; x, y = pos.get(n, (0, 0)); tr = int(c.get('transform', 0))
+        # kural bağlantı adına değil ekranın kimliğine yazılır ("desc:…")
+        out = c.get('id', n).replace('\\', '\\\\').replace('"', '\\"')
         if c.get('disabled'):
-            L.append(f'hl.monitor({{ output = "{n}", disabled = true }})')
+            L.append(f'hl.monitor({{ output = "{out}", disabled = true }})')
         elif arr == 'mirror' and n != prim:
-            L.append(f'hl.monitor({{ output = "{n}", mode = "{c["mode"]}", position = "auto", scale = {c["scale"]}, transform = {tr}, mirror = "{prim}" }})')
+            L.append(f'hl.monitor({{ output = "{out}", mode = "{c["mode"]}", position = "auto", scale = {c["scale"]}, transform = {tr}, mirror = "{prim}" }})')
         else:
-            L.append(f'hl.monitor({{ output = "{n}", mode = "{c["mode"]}", position = "{x}x{y}", scale = {c["scale"]}, transform = {tr} }})')
+            L.append(f'hl.monitor({{ output = "{out}", mode = "{c["mode"]}", position = "{x}x{y}", scale = {c["scale"]}, transform = {tr} }})')
     L.append('hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })')
     i, lk = S['input'], S['look']
     b = lambda v: 'true' if v else 'false'
@@ -1175,7 +1216,7 @@ def pane_displays():
         if n == 'eDP-1':
             try: v = int(sh('brightnessctl -m | cut -d, -f4').strip('%') or 100)
             except Exception: v = 100
-            g.add(r_scale('Parlaklık', 1, 100, 1, v, lambda x: bg_run(f'brightnessctl set {int(x)}%'), unit='%'))
+            g.add(r_scale('Parlaklık', 5, 100, 1, v, lambda x: bg_run(f'brightnessctl set {max(5, int(x))}%'), unit='%'))
         rates = sorted({int(x.split('@')[1]) for x in modes if x.split('@')[0] == cur_res}, reverse=True) or [int(c['mode'].split('@')[1])]
         cur_rate = int(c['mode'].split('@')[1]); ri = rates.index(cur_rate) if cur_rate in rates else 0
         g.add(r_combo('Yenileme hızı', [f'{r} Hertz' for r in rates], ri, lambda i: (c.__setitem__('mode', f'{cur_res}@{rates[i]}'), schedule_apply())))
@@ -1952,7 +1993,7 @@ class ControlCenter(Gtk.ApplicationWindow):
             h.append(ov)
             if extra is not None: h.append(extra)
             card.append(h); return card, sc
-        card, self.br_scale = slider_card('Ekran', 'display-brightness-symbolic', lambda v: bg_run(f'brightnessctl set {max(1, int(v))}%'))
+        card, self.br_scale = slider_card('Ekran', 'display-brightness-symbolic', lambda v: bg_run(f'brightnessctl set {max(5, int(v))}%'))
         outer.append(card)
         outb = Gtk.Button(); outb.add_css_class('cc-circle'); outb.add_css_class('cc-roundbtn'); outb.set_focusable(False); outb.set_size_request(25, 25)
         _oi = Gtk.Image.new_from_icon_name('audio-speakers-symbolic'); _oi.set_pixel_size(13); outb.set_child(_oi); outb.connect('clicked', lambda *_: (self.daemon.hide(), bg_run('tahoe-settings --pane sound')))

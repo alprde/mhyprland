@@ -6,7 +6,7 @@
   tahoe-resume restore   kayıtlı uygulamaları aç (Hyprland açılışında bir kez); kayıt kullanılınca silinir
   --dry-run              hiçbir şey açmadan/yazmadan ne yapılacağını yazar
 
-Yalnızca UYGULAMALAR ve bulundukları masaüstü geri gelir; uygulamanın içeriği (sekmeler, belgeler) uygulamanın kendi
+Uygulamalar, bulundukları masaüstü ve pencerelerin yeri (döşeli pencerelerin sırası, yüzenlerin konum ve boyutu) geri gelir; uygulamanın içeriği (sekmeler, belgeler) uygulamanın kendi
 oturum özelliğine bağlıdır. Terminal için kabuğun bulunduğu klasör korunur, içinde çalışan komutlar yeniden başlatılmaz."""
 import configparser, glob, json, os, shlex, subprocess, sys, time
 
@@ -77,6 +77,7 @@ def command(client, apps):
 
 def collect():
     apps, seen, entries = desktop_files(), set(), []
+    screens = {m['id']: m for m in hypr('monitors')}
     # özel (küçültülen/gizlenen) masaüstlerinde 'id' alanı yoktur
     for c in sorted(hypr('clients'), key=lambda c: (c['workspace'].get('id', -99), c['at'])):
         if not c.get('mapped') or not c.get('class') or c['workspace'].get('id') == -1: continue
@@ -86,7 +87,11 @@ def collect():
         # özel masaüstleri (küçültülen/gizlenen pencereler) adıyla, diğerleri numarasıyla
         target = ws['name'] if ws.get('id', -99) < 0 else ws['id']
         # aynı sürecin birden çok penceresi (tarayıcı, kod düzenleyici): bir kez başlatılır, pencerelerini kendisi açar
-        entries.append({'class': c['class'], 'workspace': target, 'cmd': cmd, 'launch': c['pid'] not in seen})
+        m = screens.get(c.get('monitor'), {'x': 0, 'y': 0})
+        # konum ekranın köşesine göre saklanır: ekranların dizilişi değişse de pencere aynı yerine döner
+        entries.append({'class': c['class'], 'workspace': target, 'cmd': cmd, 'launch': c['pid'] not in seen,
+                        'title': c.get('title', ''), 'floating': bool(c.get('floating')),
+                        'at': [c['at'][0] - m['x'], c['at'][1] - m['y']], 'size': c.get('size')})
         seen.add(c['pid'])
     return entries
 
@@ -113,6 +118,38 @@ def move(address, workspace):
                    stdout=subprocess.DEVNULL, check=False)
 
 
+def dispatch(expr):
+    subprocess.run(['hyprctl', 'dispatch', expr], stdout=subprocess.DEVNULL, check=False)
+
+
+def arrange(placed):
+    """placed: [(pencere adresi, kayıt)]. Yüzen pencereler eski konum ve boyutuna alınır; döşeli pencereler kendi
+    masaüstünde eski sıralarına (soldan sağa, yukarıdan aşağıya) göre yer değiştirir. Eski kayıtlarda konum yoktur."""
+    placed = [(a, e) for a, e in placed if e.get('at') and e.get('size')]
+    screens = {m['id']: m for m in hypr('monitors')}
+    now = {c['address']: c for c in hypr('clients')}
+    groups = {}
+    for a, e in placed:
+        c = now.get(a)
+        if not c: continue
+        if e.get('floating'):
+            m = screens.get(c.get('monitor'), {'x': 0, 'y': 0})
+            if not c.get('floating'): dispatch(f'hl.dsp.window.float({{ action = "set", window = "address:{a}" }})')
+            dispatch(f'hl.dsp.window.resize({{ x = {e["size"][0]}, y = {e["size"][1]}, relative = false, window = "address:{a}" }})')
+            dispatch(f'hl.dsp.window.move({{ x = {m["x"] + e["at"][0]}, y = {m["y"] + e["at"][1]}, relative = false, window = "address:{a}" }})')
+        elif not c.get('floating'):
+            groups.setdefault(e['workspace'], []).append((a, e))
+    for group in groups.values():
+        wanted = [a for a, e in sorted(group, key=lambda p: p[1]['at'])]        # eski sıra
+        for i, address in enumerate(wanted):
+            cur = {c['address']: c['at'] for c in hypr('clients') if c['address'] in wanted}
+            if len(cur) != len(wanted): break                                   # bir pencere bu arada kapandı
+            holder = sorted(wanted, key=lambda a: cur[a])[i]                    # şu an i. yerde duran pencere
+            if holder != address:
+                dispatch(f'hl.dsp.window.swap({{ window = "address:{address}", target = "address:{holder}" }})')
+                time.sleep(0.15)
+
+
 def restore():
     try:
         with open(FILE) as f: entries = json.load(f)
@@ -132,16 +169,21 @@ def restore():
             print(f"tahoe-resume: {e['class']} açılamadı: {err}", file=sys.stderr)
     if DRY: return
     # açılan pencereleri sınıf adına göre kayıtlı masaüstlerine yerleştir (yavaş uygulamalar için 45 sn beklenir)
-    pending, deadline = list(entries), time.time() + 45
+    pending, deadline, placed = list(entries), time.time() + 45, []
     while pending and time.time() < deadline:
         time.sleep(0.3)
         for c in hypr('clients'):
             if c['address'] in known or not c.get('mapped') or not c.get('class'): continue
             known.add(c['address'])
-            match = next((e for e in pending if e['class'] == c['class']), None)
+            same = [e for e in pending if e['class'] == c['class']]
+            # aynı uygulamanın birden çok penceresinde önce başlığı tutan kayıt seçilir
+            match = next((e for e in same if e.get('title') == c.get('title')), same[0] if same else None)
             if match:
                 pending.remove(match)
+                placed.append((c['address'], match))
                 if c['workspace'].get('id', c['workspace']['name']) != match['workspace']: move(c['address'], match['workspace'])
+    time.sleep(1)                # pencereler yerleşsin
+    arrange(placed)
 
 
 if __name__ == '__main__':

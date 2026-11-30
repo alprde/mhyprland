@@ -120,11 +120,29 @@ end
 hl.bind(mod .. " + mouse:272", hl.dsp.window.drag(),   { mouse = true })
 hl.bind(mod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
 
-hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("tahoe-osd vol up"), { locked = true, repeating = true })
-hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("tahoe-osd vol down"),      { locked = true, repeating = true })
-hl.bind("XF86AudioMute",        hl.dsp.exec_cmd("tahoe-osd vol mute"),     { locked = true })
-hl.bind("XF86MonBrightnessUp",  hl.dsp.exec_cmd("tahoe-osd bri up"), { locked = true, repeating = true })
-hl.bind("XF86MonBrightnessDown",hl.dsp.exec_cmd("tahoe-osd bri down"), { locked = true, repeating = true })
+-- Fn tuşları. ignore_mods: bazı dizüstülerde ekran tuşu "Windows+P" gönderir; Windows tuşu basılı sayılırsa bile
+-- sonraki Fn tuşları çalışsın diye değiştirici tuşlar yok sayılır.
+local fn  = { locked = true, ignore_mods = true }
+local fnr = { locked = true, ignore_mods = true, repeating = true }
+hl.bind("XF86AudioRaiseVolume",  hl.dsp.exec_cmd("tahoe-osd vol up"),   fnr)
+hl.bind("XF86AudioLowerVolume",  hl.dsp.exec_cmd("tahoe-osd vol down"), fnr)
+hl.bind("XF86AudioMute",         hl.dsp.exec_cmd("tahoe-osd vol mute"), fn)
+hl.bind("XF86MonBrightnessUp",   hl.dsp.exec_cmd("tahoe-osd bri up"),   fnr)
+hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("tahoe-osd bri down"), fnr)
+-- mikrofon ve oynatıcı tuşları (oynatıcı tuşları MPRIS destekleyen uygulamaları yönetir: tarayıcı, Spotify vb.)
+hl.bind("XF86AudioMicMute", hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"), fn)
+hl.bind("XF86AudioPlay",    hl.dsp.exec_cmd("tahoe-osd media play"), fn)
+hl.bind("XF86AudioPause",   hl.dsp.exec_cmd("tahoe-osd media play"), fn)
+hl.bind("XF86AudioNext",    hl.dsp.exec_cmd("tahoe-osd media next"),       fn)
+hl.bind("XF86AudioPrev",    hl.dsp.exec_cmd("tahoe-osd media prev"),   fn)
+-- dokunmatik yüzey tuşu: dizüstüne göre "aç", "kapat" ya da "değiştir" sinyali gelir; hepsi durumu değiştirir
+os.remove((os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/tahoe-touchpad-off")   -- yeniden yüklemede yüzey açık başlar
+for _, key in ipairs({ "XF86TouchpadToggle", "XF86TouchpadOn", "XF86TouchpadOff" }) do
+  hl.bind(key, hl.dsp.exec_cmd(P .. "tahoe-touchpad"), fn)
+end
+-- ekran tuşu (Windows+P sinyali) → Ekran ayarları; hesap makinesi tuşu → kuruluysa KCalc
+hl.bind(mod .. " + P",      hl.dsp.exec_cmd(P .. "tahoe-settings --pane displays"))
+hl.bind("XF86Calculator",   hl.dsp.exec_cmd("sh -c 'command -v kcalc >/dev/null && exec kcalc'"), fn)
 
 hl.window_rule({ name = "suppress-maximize", match = { class = ".*" }, suppress_event = "maximize" })
 

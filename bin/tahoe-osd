@@ -1,13 +1,36 @@
 #!/usr/bin/env bash
 # Ses/parlaklığı değiştirir ve macOS tarzı göstergeyi (Quickshell OSD) tetikler.
-# Kullanım: tahoe-osd vol up|down|mute  |  tahoe-osd bri up|down
+# Kullanım: tahoe-osd vol up|down|mute  |  tahoe-osd bri up|down  |  tahoe-osd media play|next|prev
+if [ "$1" = media ]; then
+  case "$2" in
+    play) cmd=play-pause ;;
+    next) cmd=next ;;
+    prev) cmd=previous ;;
+    *) echo "kullanım: tahoe-osd media play|next|prev" >&2; exit 1 ;;
+  esac
+  if playerctl "$cmd" 2>/dev/null; then
+    sleep 0.3                                   # oynatıcı yeni durumu ve parça adını bildirsin
+    state=$2
+    if [ "$2" = play ]; then
+      case "$(playerctl status 2>/dev/null)" in Playing) state=play ;; *) state=pause ;; esac
+    fi
+    title=$(playerctl metadata --format '{{title}}' 2>/dev/null)
+  else
+    state=$2 title="Oynatıcı yok"
+  fi
+  # başlıktaki satır sonları tek satıra iner; baştaki boşluk, "-" ile başlayan adın seçenek sanılmasını önler
+  exec qs -c tahoe ipc call osd media "$state" " ${title//$'\n'/ }"
+fi
 case "$1 $2" in
   "vol up")   wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+ ;;
   "vol down") wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- ;;
   "vol mute") wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
   "bri up")   brightnessctl set 5%+ >/dev/null ;;
-  "bri down") brightnessctl set 5%- >/dev/null ;;
-  *) echo "kullanım: tahoe-osd vol|bri up|down|mute" >&2; exit 1 ;;
+  "bri down")
+    # en az %5: bazı ekranlarda (ör. nvidia_wmi_ec_backlight) 0 değeri karartmak yerine parlaklığı yeniden artırır
+    cur=$(brightnessctl -m | cut -d, -f4 | tr -d %)
+    brightnessctl set "$(( cur - 5 > 5 ? cur - 5 : 5 ))%" >/dev/null ;;
+  *) echo "kullanım: tahoe-osd vol|bri|media …" >&2; exit 1 ;;
 esac
 if [ "$1" = vol ]; then
   out=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)               # "Volume: 0.55 [MUTED]"
