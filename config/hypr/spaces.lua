@@ -67,6 +67,8 @@ local function drop_rule(id)
 end
 
 local function apply(name)
+  -- liste her zaman numara sırasındadır: Hyprland geçiş animasyonunun yönünü ve yerleşik kaydırmayı numaraya göre seçer.
+  -- Mission Control'de yeniden sıralama numarayı değil, masaüstünün PENCERELERİNİ yeni numaraya taşır (aşağıda place()).
   table.sort(mons[name].ids)
   for i, id in ipairs(mons[name].ids) do set_rule(id, name, i == 1) end
 end
@@ -113,13 +115,24 @@ local function free_id(m)
   end
 end
 
--- ekrandaki masaüstleri, sırayla (takılı olmayan ekrandan buraya taşınanlar da sona eklenir)
+-- ekrandaki masaüstleri, kullanıcının seçtiği sırayla (kayıtta olmayanlar, ör. takılı olmayan ekrandan gelenler, numara sırasıyla sona eklenir)
 local function on_monitor(name)
-  local out = {}
+  local present = {}
   for _, w in ipairs(hl.get_workspaces()) do
-    if w.id and w.id > 0 and w.monitor and w.monitor.name == name then out[#out + 1] = w.id end   -- özel alanda id yok (nil)
+    if w.id and w.id > 0 and w.monitor and w.monitor.name == name then present[w.id] = true end   -- özel alanda id yok (nil)
   end
-  table.sort(out)
+  local out, seen = {}, {}
+  local mon = monitor_named(name)
+  local rec = mon and mons[key_of(mon)]
+  if rec then
+    for _, id in ipairs(rec.ids) do
+      if present[id] then out[#out + 1] = id; seen[id] = true end
+    end
+  end
+  local rest = {}
+  for id in pairs(present) do if not seen[id] then rest[#rest + 1] = id end end
+  table.sort(rest)
+  for _, id in ipairs(rest) do out[#out + 1] = id end
   return out
 end
 
@@ -154,6 +167,7 @@ end
 local function sync()
   for _, m in ipairs(hl.get_monitors()) do ensure(m) end
   adopt()
+  S.normalize()
 end
 
 -- ---- kullanıcı eylemleri ----
@@ -188,16 +202,167 @@ function S.move(n)
   if id then hl.dispatch(hl.dsp.window.move({ workspace = id })) end
 end
 
--- + : ekrana yeni masaüstü ekle (verilirse bir pencereyi de oraya taşı); geçiş yapmaz
+-- ---- içerik taşıma: masaüstünün numarası değil, içindeki pencereler yer değiştirir ----
+local function addr_of(a) return tostring(a):match("^0x") and a or ("0x" .. a) end
+
+local function log(msg)
+  local f = io.open((os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/tahoe-mc.log", "a")
+  if f then f:write(os.date("%H:%M:%S "), "lua: ", msg, "\n"); f:close() end
+end
+
+local function sorted_copy(t)
+  local c = {}
+  for i, v in ipairs(t) do c[i] = v end
+  table.sort(c)
+  return c
+end
+
+-- verilen numaraların (verilen sırayla) içeriği: her biri için pencere adresleri ve etkin olup olmadığı
+local function contents(ids)
+  local by, act = {}, {}
+  for _, w in ipairs(hl.get_windows()) do
+    local id = w.workspace and w.workspace.id
+    if id and id > 0 then by[id] = by[id] or {}; by[id][#by[id] + 1] = w.address end   -- özel alanda id yok
+  end
+  for _, m in ipairs(hl.get_monitors()) do
+    if m.active_workspace and m.active_workspace.id then act[m.active_workspace.id] = true end
+  end
+  local out = {}
+  for i, id in ipairs(ids) do out[i] = { wins = by[id] or {}, active = act[id] or false } end
+  return out
+end
+
+-- içerikleri sırayla numaralara yerleştir: pencereleri yeni numaraya taşır, etkin olan içeriğin yeni numarasına geçer
+local function place(ids, list)
+  local back = hl.get_active_monitor()
+  local cur = {}
+  for _, w in ipairs(hl.get_windows()) do cur[w.address] = w.workspace and w.workspace.id end
+  for k, c in ipairs(list) do
+    for _, a in ipairs(c.wins) do
+      if cur[a] ~= ids[k] then
+        hl.dispatch(hl.dsp.window.move({ workspace = ids[k], follow = false, window = "address:" .. addr_of(a) }))
+      end
+    end
+  end
+  for k, c in ipairs(list) do
+    if c.active then hl.dispatch(hl.dsp.focus({ workspace = ids[k] })) end
+  end
+  if back then hl.dispatch(hl.dsp.focus({ monitor = back.name })) end
+end
+
+local function index_of(t, v)
+  for i, x in ipairs(t) do if x == v then return i end end
+end
+
+-- başka ekrana taşı: masaüstünün içeriği hedef ekranın pos. sırasına girer, kaynak ekranın sonraki masaüstleri birer yukarı kayar
+-- (kaynakta en yüksek numara kapanır). Numaralar hep sıralı kalır, hiçbir masaüstü yeniden adlandırılmaz.
+local function transfer(id, to_mon, pos)
+  local from_key = owner(id)
+  local m, to_key = ensure(to_mon)
+  if not from_key or not m or from_key == to_key then log("taşıma yok sayıldı: " .. tostring(id)); return end
+  local ia = sorted_copy(mons[from_key].ids)
+  if #ia < 2 or #mons[to_key].ids >= PER then log("taşıma reddedildi (son masaüstü ya da hedef dolu): " .. tostring(id)); return end
+  local newid
+  local top = 0
+  for _, v in ipairs(m.ids) do if v > top then top = v end end
+  if top + 1 <= m.slot * PER + PER and not owner(top + 1) and not exists(top + 1) then newid = top + 1 else newid = free_id(m) end
+  if not newid then log("hedefte boş numara yok"); return end
+  local back = hl.get_active_monitor()
+
+  -- önce hedef: yeni numarayı ekle, içeriği sırasına koy
+  local ib = sorted_copy(m.ids)
+  local cb = contents(ib)
+  local fa = index_of(ia, id)
+  local ca = contents(ia)
+  local item = table.remove(ca, fa)
+  local was_active = item.active
+  item.active = false
+  m.ids[#m.ids + 1] = newid
+  apply(to_key)
+  local ib2 = sorted_copy(m.ids)
+  table.insert(cb, math.max(1, math.min(pos or (#cb + 1), #cb + 1)), item)
+  place(ib2, cb)
+
+  -- sonra kaynak: içerikler boşalan yeri doldurur, en yüksek numara kapanır
+  if was_active and #ca > 0 then ca[math.min(fa, #ca)].active = true end   -- taşınan açıktıysa komşusuna geç
+  local keep = {}
+  for k = 1, #ca do keep[k] = ia[k] end
+  place(keep, ca)
+  local last = ia[#ia]
+  local _, li = owner(last)
+  if li then table.remove(mons[from_key].ids, li) end
+  drop_rule(last)
+  apply(from_key)
+  save()
+  if back then hl.dispatch(hl.dsp.focus({ monitor = back.name })) end
+end
+
+-- sürükle-bırak: id masaüstünü, target masaüstünün sırasına taşır. Aynı ekranda içerikler kayar (numaralar sıralı kalır);
+-- target başka ekrandaysa masaüstü o ekrana, o sıraya geçer.
+function S.reorder(id, target)
+  local name, from = owner(id)
+  local name2, to = owner(target)
+  if not name or not name2 or id == target then return end
+  if name ~= name2 then
+    for _, mon in ipairs(hl.get_monitors()) do
+      if key_of(mon) == name2 then transfer(id, mon, index_of(sorted_copy(mons[name2].ids), target)); return end
+    end
+    return
+  end
+  local ids = sorted_copy(mons[name].ids)
+  local f, t = index_of(ids, id), index_of(ids, target)
+  local list = contents(ids)
+  table.insert(list, t, table.remove(list, f))
+  place(ids, list)
+end
+
+-- "+" üzerine bırakma: masaüstünü verilen ekranın sonuna taşır (aynı ekransa bir şey yapmaz)
+function S.send(id, name)
+  local mon = monitor_named(name)
+  if mon then transfer(id, mon) end
+end
+
+-- + : ekrana yeni masaüstü ekle (verilirse bir pencereyi de oraya taşı); geçiş yapmaz. Yeni masaüstü her zaman sondadır.
 function S.add(name, address)
   local mon = monitor_named(name)
   if not mon then return end
   local m, key = ensure(mon)
-  local id = m and #on_monitor(name) < PER and free_id(m)
+  if not m or #on_monitor(name) >= PER then return end
+  local top = 0
+  for _, v in ipairs(m.ids) do if v > top then top = v end end
+  local id = (top + 1 <= m.slot * PER + PER and not owner(top + 1) and not exists(top + 1)) and top + 1 or free_id(m)
   if not id then return end
+  local old = sorted_copy(m.ids)
   m.ids[#m.ids + 1] = id
-  apply(key); save()
+  apply(key)
+  if id < old[#old] then
+    -- numara sona düşmüyorsa (aralık dolmuş) içerikler birer kayar, boş masaüstü sona gelir
+    local list = contents(old)
+    list[#list + 1] = { wins = {}, active = false }
+    place(sorted_copy(m.ids), list)
+    id = sorted_copy(m.ids)[#m.ids]
+  end
+  save()
   if address then hl.dispatch(hl.dsp.window.move({ workspace = id, follow = false, window = "address:" .. address })) end
+end
+
+-- eski kayıtlar numara sırasında değilse (önceki sürümde sıra ayrı tutuluyordu) görünen sırayı koruyarak numaralara yerleştirir
+function S.normalize()
+  for _, mon in ipairs(hl.get_monitors()) do
+    local key = mons[key_of(mon)] and key_of(mon)
+    if key then
+      local order = mons[key].ids
+      local sorted = sorted_copy(order)
+      local same = true
+      for i, v in ipairs(order) do if v ~= sorted[i] then same = false end end
+      if not same then
+        place(sorted, contents(order))
+        mons[key].ids = sorted
+        apply(key)
+        save()
+      end
+    end
+  end
 end
 
 -- × : masaüstünü sil; pencereleri soldakine (ilkse sağdakine) geçer. Ekranın son masaüstü silinemez.

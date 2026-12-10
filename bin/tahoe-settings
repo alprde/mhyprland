@@ -2355,6 +2355,32 @@ button.mc-card:hover { background: rgba(255,255,255,0.16); border-color: rgba(25
 """
 
 
+def mc_log(msg):
+    """Mission Control sürükle-bırak günlüğü ($XDG_RUNTIME_DIR/tahoe-mc.log): sessizce yok sayılan bırakmaları teşhis etmek için."""
+    try:
+        with open(os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'tahoe-mc.log'), 'a') as f:
+            f.write(time.strftime('%H:%M:%S ') + msg + '\n')
+    except Exception:
+        pass
+
+
+def mc_order(mon, present):
+    """Ekranın masaüstlerini kullanıcının seçtiği sırayla döndürür (Lua tarafı sırayı spaces.state'e yazar); kayıtta olmayanlar numara sırasıyla sona eklenir."""
+    saved = []
+    try:
+        path = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'tahoe', 'spaces.state')
+        keys = ('desc:' + (mon.get('description') or ''), mon['name'])   # harici ekran açıklamasıyla, dahili ekran adıyla kayıtlıdır
+        for line in open(path, encoding='utf-8'):
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) >= 3 and parts[0] in keys:
+                saved = [int(x) for x in parts[2].split()]
+                break
+    except Exception:
+        pass
+    out = [i for i in saved if i in present]
+    return out + sorted(present - set(out))
+
+
 def mc_collect(mon_name, grab=True):
     """Mission Control için sistem durumu + (varsa) ekranın gerçek görüntüsü."""
     mons = hypr_json('monitors')
@@ -2365,7 +2391,8 @@ def mc_collect(mon_name, grab=True):
     mw, mh = int(mon['width'] / scale), int(mon['height'] / scale)
     active = mon['activeWorkspace']['id']
     # yalnız BU ekranın masaüstleri (macOS: her ekranın Mission Control'ü kendi masaüstlerini gösterir)
-    ids = sorted({w['id'] for w in wss if w.get('id', 0) > 0 and w['monitor'] == mon['name']} | {active})   # özel alanda 'id' yok
+    present = {w['id'] for w in wss if w.get('id', 0) > 0 and w['monitor'] == mon['name']} | {active}   # özel alanda 'id' yok
+    ids = mc_order(mon, present)
     clients = [c for c in cls if c.get('mapped') and c['workspace'].get('id', 0) > 0]
     shot = None
     try:
@@ -2458,6 +2485,14 @@ class MissionControl(Gtk.ApplicationWindow):
         self.root.append(self.bar); self.root.append(self.area)
         self.set_child(self.root)
         g = Gtk.GestureClick(); g.connect('released', lambda *_: self.daemon.hide()); self.root.add_controller(g)
+        # küçük resimlerin dışına (boşluğa) bırakılan masaüstü bu ekranın sonuna taşınır; küçük resmin tam üstüne denk getirmek gerekmez
+        rd = Gtk.DropTarget.new(str, Gdk.DragAction.MOVE)
+        def on_root_drop(t, val, x, y):
+            mc_log(f"bırakma (boşluk): {val!r} (ekran {self.gmon.get_connector() if self.gmon else '?'})")
+            if str(val).startswith('ws:'): self.daemon.mc_send(self, str(val)[3:])
+            return str(val).startswith('ws:')
+        rd.connect('drop', on_root_drop)
+        self.root.add_controller(rd)
         kc = Gtk.EventControllerKey()
         kc.connect('key-pressed', lambda c, kv, kc_, st: (self.daemon.hide(), True)[1] if kv == Gdk.KEY_Escape else False)
         self.add_controller(kc)
@@ -2485,6 +2520,13 @@ class MissionControl(Gtk.ApplicationWindow):
             b.set_child(v); b.connect('clicked', lambda _b, w=wid: self.daemon.mc_goto(w))
             mc = Gtk.EventControllerMotion(); mc.connect('enter', lambda *_a, w=wid: self.select(w)); b.add_controller(mc)
             self.drop_target(b, wid)
+            # küçük resmi sürükleyip başka bir küçük resmin üstüne bırakınca masaüstlerinin sırası değişir
+            ds = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+            ds.connect('prepare', lambda _s, x_, y_, w=wid: Gdk.ContentProvider.new_for_value(f'ws:{w}'))
+            ds.connect('drag-begin', lambda s_, _d, bb=b: self.drag_begin(s_, bb))
+            ds.connect('drag-end', lambda s_, _d, _del, bb=b: bb.set_opacity(1.0))
+            ds.connect('drag-cancel', lambda s_, _d, _r, bb=b: (bb.set_opacity(1.0), False)[1])
+            b.add_controller(ds)
             ov = Gtk.Overlay(); ov.set_child(b)
             if len(data['ids']) > 1:   # macOS: imleç küçük resmin üstündeyken sol üstte silme düğmesi
                 x = Gtk.Button(label='✕'); x.add_css_class('mc-close'); x.set_focusable(False); x.set_tooltip_text('Masaüstünü sil')
@@ -2505,7 +2547,16 @@ class MissionControl(Gtk.ApplicationWindow):
         dt = Gtk.DropTarget.new(str, Gdk.DragAction.MOVE)
         dt.connect('enter', lambda *_: (btn.add_css_class('drop'), Gdk.DragAction.MOVE)[1])
         dt.connect('leave', lambda *_: btn.remove_css_class('drop'))
-        dt.connect('drop', lambda t, val, x, y: (btn.remove_css_class('drop'), self.daemon.mc_move(self, val, ws) if ws else self.daemon.mc_add(self, val), True)[2])
+        def on_drop(t, val, x, y):
+            btn.remove_css_class('drop')
+            mc_log(f"bırakma: {val!r} → {'masaüstü ' + str(ws) if ws else '+ düğmesi'} (ekran {self.gmon.get_connector() if self.gmon else '?'})")
+            if str(val).startswith('ws:'):   # masaüstü küçük resmi: yalnız başka bir masaüstünün üstüne bırakılınca sıralanır
+                if ws: self.daemon.mc_reorder(self, str(val)[3:], ws)
+                else: self.daemon.mc_send(self, str(val)[3:])   # "+" : masaüstü bu ekranın sonuna taşınır
+            elif ws: self.daemon.mc_move(self, val, ws)
+            else: self.daemon.mc_add(self, val)
+            return True
+        dt.connect('drop', on_drop)
         btn.add_controller(dt)
 
     def drag_begin(self, src, card):
@@ -2521,7 +2572,7 @@ class MissionControl(Gtk.ApplicationWindow):
         old, sel = self.data, self.sel
         data = mc_collect(self.gmon.get_connector() if self.gmon else None, grab=False)
         if not data or not old: return
-        data['shot'] = old.get('shot')
+        data['shot'] = old.get('shot') if data['active'] == old['active'] else None   # etkin masaüstü değiştiyse eski görüntü yanlış masaüstünü gösterirdi
         pos0 = dict(old.get('pos0') or {c['address']: (c['at'], c['size']) for c in old['clients']})
         data['pos0'] = pos0
         self.build(data)
@@ -2710,13 +2761,19 @@ class CCDaemon:
             print('mission control arka planı:', e, file=sys.stderr)
 
     def show_mission(self):
+        """Mission Control tüm ekranlarda birlikte açılır: her ekran kendi masaüstü şeridini gösterir (küçük resimler ekranlar arasında sürüklenebilir)."""
         name, _ = self.focused()
-        mc = self.mcs.get(name) or next(iter(self.mcs.values()))
         self.refresh_css()
-        data = mc_collect(mc.gmon.get_connector() if mc.gmon else name)
-        if not data: return
         for w in list(self.panels.values()) + list(self.catchers.values()) + list(self.mcs.values()): w.set_visible(False)
-        self.update_mc_bg(mc); mc.build(data); mc.present(); self.label = 'mission'; self.opened = time.time()
+        first = self.mcs.get(name) or next(iter(self.mcs.values()))
+        # odaktaki ekran en son açılır ki klavye (Esc) onda kalsın
+        for mc in [m for m in self.mcs.values() if m is not first] + [first]:
+            data = mc_collect(mc.gmon.get_connector() if mc.gmon else name)
+            if not data: continue
+            if LS_OK:
+                Gtk4LayerShell.set_keyboard_mode(mc, Gtk4LayerShell.KeyboardMode.EXCLUSIVE if mc is first else Gtk4LayerShell.KeyboardMode.ON_DEMAND)
+            self.update_mc_bg(mc); mc.build(data); mc.present()
+        self.label = 'mission'; self.opened = time.time()
 
     def mc_goto(self, ws):
         self.hide(); sh(f"hyprctl dispatch 'hl.dsp.focus({{ workspace = {int(ws)} }})'")
@@ -2735,6 +2792,25 @@ class CCDaemon:
         arg = f'"{name}"' + (f', "{address}"' if address else '')
         sh(f"hyprctl eval 'TahoeSpaces.add({arg})'")
         GLib.timeout_add(180, lambda: (mc.refresh(), False)[1])
+
+    def mc_refresh_all(self):
+        """Her ekranın Mission Control şeridini yenile (masaüstü ekranlar arasında taşınınca ikisi de değişir)."""
+        for m in self.mcs.values():
+            if m.get_visible(): m.refresh()
+        return False
+
+    def mc_reorder(self, mc, src, target):
+        """Masaüstü küçük resmini sürükleyip bırakma: src masaüstünü target'ın sırasına taşır; target başka ekrandaysa masaüstü o ekrana geçer."""
+        if not (re.fullmatch(r'\d+', str(src)) and re.fullmatch(r'\d+', str(target))) or src == str(target): return
+        sh(f"hyprctl eval 'TahoeSpaces.reorder({int(src)}, {int(target)})'")
+        GLib.timeout_add(350, self.mc_refresh_all)
+
+    def mc_send(self, mc, src):
+        """Masaüstü küçük resmini bu ekranın "+" düğmesine bırakma: masaüstü bu ekranın sonuna taşınır."""
+        name = mc.gmon.get_connector() if mc.gmon else ''
+        if not re.fullmatch(r'\d+', str(src)) or not re.fullmatch(r'[\w-]+', name): return
+        sh(f"hyprctl eval 'TahoeSpaces.send({int(src)}, \"{name}\")'")
+        GLib.timeout_add(350, self.mc_refresh_all)
 
     def mc_remove(self, mc, ws):
         """Masaüstünü sil; pencereleri komşu masaüstüne geçer."""

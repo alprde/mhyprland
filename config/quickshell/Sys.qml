@@ -47,9 +47,30 @@ Singleton {
             const n = ev.name
             if (n.startsWith("activewindow") || n === "closewindow" || n === "openwindow" || n === "workspacev2" || n === "movewindowv2")
                 awDebounce.restart()
+            // masaüstü noktaları: oluşma/silinme/taşınma/yeniden adlandırma/odak/ekran değişiminde yeniden oku
+            if (n.indexOf("workspace") >= 0 || n.startsWith("focusedmon") || n.startsWith("monitor"))
+                spDebounce.restart()
         }
     }
-    Component.onCompleted: { aw.exec(["hyprctl", "activewindow", "-j"]); net.exec(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev"]) }
+
+    // ---- masaüstü noktaları (Mission Control'de seçilen sıra + gerçek durum) ----
+    // Quickshell'in kendi masaüstü listesi, masaüstü numarası değişince (ekranlar arası taşıma) eski kayıtları tutabiliyor;
+    // bu yüzden noktalar doğrudan hyprctl + spaces.state'ten (tahoe-spaces-json) okunur.
+    property var spaces: ({})      // { "DP-2": { ids: [11, 12], active: 11 }, ... }
+    Timer { id: spDebounce; interval: 40; onTriggered: sp.exec([Quickshell.env("HOME") + "/.local/bin/tahoe-spaces-json"]) }
+    Timer { interval: 5000; running: true; repeat: true; onTriggered: sp.exec([Quickshell.env("HOME") + "/.local/bin/tahoe-spaces-json"]) }   // olay kaçarsa kendini düzeltir
+    Process {
+        id: sp
+        stdout: StdioCollector {
+            onStreamFinished: { try { root.spaces = JSON.parse(text) } catch (e) {} }
+        }
+    }
+    FileView {   // sıra Mission Control'den değişince (olay gelmez) dosya değişikliğiyle yenile
+        path: Quickshell.env("HOME") + "/.config/tahoe/spaces.state"
+        watchChanges: true
+        onFileChanged: spDebounce.restart()
+    }
+    Component.onCompleted: { sp.exec([Quickshell.env("HOME") + "/.local/bin/tahoe-spaces-json"]); aw.exec(["hyprctl", "activewindow", "-j"]); net.exec(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev"]) }
 
     // ---- ağ (nmcli; tarama başlatmaz) ----
     property string netKind: "none"     // wifi | wired | none
